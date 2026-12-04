@@ -1,11 +1,10 @@
 """Local experimental trust registry. Administrative writes require trusted caller.
 SQLite persistence is not hardware-backed rollback protection.
 """
-import base64
-import re
 import sqlite3
 from contextlib import closing
 from .event_crypto import EventKeyBinding
+from .guardian_crypto import validate_key
 
 class GuardianTrustRegistry:
     def __init__(self, path):
@@ -18,6 +17,9 @@ class GuardianTrustRegistry:
                 key_id TEXT NOT NULL, public_key TEXT NOT NULL UNIQUE,
                 active INTEGER NOT NULL CHECK(active IN (0,1)),
                 PRIMARY KEY(actor,key_id))""")
+            db.execute("BEGIN IMMEDIATE")
+            if "algorithm" not in {r[1] for r in db.execute("PRAGMA table_info(guardian_keys)")}:
+                db.execute("ALTER TABLE guardian_keys ADD COLUMN algorithm TEXT NOT NULL DEFAULT 'Ed25519'")
             db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS guardian_active_device
                 ON guardian_keys(device) WHERE active=1""")
 
@@ -29,12 +31,7 @@ class GuardianTrustRegistry:
         if not all(isinstance(v,str) and v.strip() for v in
                    (dse,device,binding.identity,binding.key_id)):
             raise ValueError("missing identity")
-        if binding.algorithm != "Ed25519" or not re.fullmatch(
-                r"[A-Za-z0-9_-]{43}", binding.public_key):
-            raise ValueError("invalid Ed25519 key")
-        raw = base64.urlsafe_b64decode(binding.public_key + "=")
-        if len(raw)!=32 or base64.urlsafe_b64encode(raw).decode().rstrip("=")!=binding.public_key:
-            raise ValueError("noncanonical public key")
+        validate_key(binding)
 
     def register(self, dse, device, binding):
         self._validate(dse,device,binding)
@@ -42,15 +39,15 @@ class GuardianTrustRegistry:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM guardian_keys WHERE device=?", (device,)).fetchone():
                 raise ValueError("device already enrolled; use rotation")
-            db.execute("INSERT INTO guardian_keys VALUES (?,?,?,?,?,1)",
-                       (dse,device,binding.identity,binding.key_id,binding.public_key))
+            db.execute("INSERT INTO guardian_keys (dse,device,actor,key_id,public_key,active,algorithm) VALUES (?,?,?,?,?,1,?)",
+                       (dse,device,binding.identity,binding.key_id,binding.public_key,binding.algorithm))
 
     def resolve(self, dse, device, actor, key_id):
         with closing(self._connect()) as db:
-            row = db.execute("""SELECT public_key FROM guardian_keys
+            row = db.execute("""SELECT public_key,algorithm FROM guardian_keys
                 WHERE dse=? AND device=? AND actor=? AND key_id=? AND active=1""",
                 (dse,device,actor,key_id)).fetchone()
-        return EventKeyBinding(actor,key_id,"Ed25519",row[0]) if row else None
+        return EventKeyBinding(actor,key_id,row[1],row[0]) if row else None
 
     def revoke(self, dse, device, actor, key_id):
         with closing(self._connect()) as db, db:
@@ -68,5 +65,5 @@ class GuardianTrustRegistry:
                 (dse,device,binding.identity,old_key_id))
             if result.rowcount != 1:
                 raise ValueError("no active matching key")
-            db.execute("INSERT INTO guardian_keys VALUES (?,?,?,?,?,1)",
-                       (dse,device,binding.identity,binding.key_id,binding.public_key))
+            db.execute("INSERT INTO guardian_keys (dse,device,actor,key_id,public_key,active,algorithm) VALUES (?,?,?,?,?,1,?)",
+                       (dse,device,binding.identity,binding.key_id,binding.public_key,binding.algorithm))

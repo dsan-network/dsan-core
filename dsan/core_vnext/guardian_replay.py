@@ -22,12 +22,12 @@ class GuardianReplayGate:
         challenge = secrets.token_hex(32)
         with closing(self.registry._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("""SELECT public_key FROM guardian_keys
+            row = db.execute("""SELECT public_key,algorithm FROM guardian_keys
                 WHERE dse=? AND device=? AND actor=? AND key_id=? AND active=1""",
                 (expected.dse_id,expected.device_id,expected.binding.identity,
                  expected.binding.key_id)).fetchone()
             if not row or expected.binding != EventKeyBinding(
-                    expected.binding.identity,expected.binding.key_id,"Ed25519",row[0]):
+                    expected.binding.identity,expected.binding.key_id,row[1],row[0]):
                 raise ValueError("untrusted Guardian")
             db.execute("INSERT INTO guardian_challenges VALUES (?,?,?,?,?,?,?,?,?,0)",
                 (challenge,expected.dse_id,expected.device_id,expected.binding.identity,
@@ -41,7 +41,7 @@ class GuardianReplayGate:
             return False
         with closing(self.registry._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("""SELECT c.issued,c.expires,k.public_key
+            row = db.execute("""SELECT c.issued,c.expires,k.public_key,k.algorithm
                 FROM guardian_challenges c JOIN guardian_keys k
                 ON c.dse=k.dse AND c.device=k.device AND c.actor=k.actor AND c.key_id=k.key_id
                 WHERE c.challenge=? AND c.dse=? AND c.device=? AND c.actor=?
@@ -51,7 +51,7 @@ class GuardianReplayGate:
                  expected.intent_digest,expected.transaction_digest)).fetchone()
             if not row or not row[0] <= now < row[1]:
                 return False
-            binding = EventKeyBinding(expected.binding.identity,expected.binding.key_id,"Ed25519",row[2])
+            binding = EventKeyBinding(expected.binding.identity,expected.binding.key_id,row[3],row[2])
             if binding != expected.binding:
                 return False
             if not verify_guardian_proof(proof,replace(expected,binding=binding),now=now):
