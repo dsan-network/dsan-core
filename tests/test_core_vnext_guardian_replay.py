@@ -1,0 +1,79 @@
+import base64
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from dsan.core_vnext.event_crypto import EventKeyBinding, signing_bytes
+from dsan.core_vnext.guardian_authorization import PROTOCOL, GuardianExpectation
+from dsan.core_vnext.guardian_registry import GuardianTrustRegistry
+from dsan.core_vnext.guardian_replay import GuardianReplayGate
+
+def b64(raw):
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+class ReplayTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name)/"trust.db"
+        self.registry = GuardianTrustRegistry(self.path)
+        self.gate = GuardianReplayGate(self.registry)
+        self.key = Ed25519PrivateKey.generate()
+        binding = EventKeyBinding("guardian:1","key:1","Ed25519",
+            b64(self.key.public_key().public_bytes(Encoding.Raw,PublicFormat.Raw)))
+        self.registry.register("dse:1","device:1",binding)
+        self.expected = self.gate.issue(GuardianExpectation(
+            "dse:1","device:1","a"*64,"b"*64,"",binding),now=100)
+        self.proof = dict(protocol=PROTOCOL,object_id="proof:1",actor="guardian:1",
+            dse_id="dse:1",device_id="device:1",intent_digest="a"*64,
+            transaction_digest="b"*64,challenge=self.expected.challenge,
+            issued_at=101,expires_at=200,decision="approve",
+            integrity=dict(signer="guardian:1",key_id="key:1",algorithm="Ed25519"))
+        self.sign()
+
+    def sign(self):
+        self.proof["integrity"]["signature"] = b64(self.key.sign(signing_bytes(self.proof)))
+
+    def consume(self):
+        return self.gate.consume(self.proof,self.expected,now=150)
+
+    def test_once_and_restart(self):
+        self.assertTrue(self.consume())
+        self.assertFalse(self.consume())
+        self.gate = GuardianReplayGate(GuardianTrustRegistry(self.path))
+        self.assertFalse(self.consume())
+
+    def test_concurrent(self):
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(lambda _: self.consume(),range(8)))
+        self.assertEqual(sum(results),1)
+
+    def test_revocation(self):
+        self.registry.revoke("dse:1","device:1","guardian:1","key:1")
+        self.assertFalse(self.consume())
+
+    def test_invalid_does_not_consume(self):
+        self.proof["transaction_digest"]="c"*64
+        self.assertFalse(self.consume())
+        self.proof["transaction_digest"]="b"*64
+        self.assertTrue(self.consume())
+
+    def test_expiry(self):
+        self.assertFalse(self.gate.consume(self.proof,self.expected,now=220))
+
+    def test_proof_outside_challenge_window(self):
+        self.proof["issued_at"]=99
+        self.sign()
+        self.assertFalse(self.consume())
+
+    def test_unissued_challenge(self):
+        from dataclasses import replace
+        expected=replace(self.expected,challenge="d"*64)
+        self.proof["challenge"]=expected.challenge
+        self.sign()
+        self.assertFalse(self.gate.consume(self.proof,expected,now=150))
+
+if __name__ == "__main__":
+    unittest.main()
