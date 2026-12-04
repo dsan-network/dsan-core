@@ -26,7 +26,7 @@ class BridgeTests(unittest.TestCase):
         self.gate=GuardianReplayGate(self.registry)
         self.expected=self.gate.issue(GuardianExpectation("dse:1","device:1","a"*64,"b"*64,"",self.binding),now=100)
         self.proof=dict(protocol=PROTOCOL,object_id="proof:1",actor="guardian:1",
-            dse_id="dse:1",device_id="device:1",intent_digest="a"*64,transaction_digest="b"*64",
+            dse_id="dse:1",device_id="device:1",intent_digest="a"*64,transaction_digest="b"*64,
             challenge=self.expected.challenge,issued_at=101,expires_at=200,decision="approve",
             integrity=dict(signer="guardian:1",key_id="key:1",algorithm=P256))
         self.sign()
