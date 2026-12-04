@@ -2,6 +2,7 @@
 from contextlib import closing
 from dataclasses import replace
 import secrets
+from .execution_ledger import canonical_json, sha256_json
 from .guardian_authorization import GuardianExpectation, verify_guardian_proof
 from .event_crypto import EventKeyBinding
 
@@ -14,6 +15,20 @@ class GuardianReplayGate:
                 actor TEXT NOT NULL, key_id TEXT NOT NULL, intent TEXT NOT NULL,
                 tx TEXT NOT NULL, issued INTEGER NOT NULL, expires INTEGER NOT NULL,
                 consumed INTEGER NOT NULL DEFAULT 0 CHECK(consumed IN (0,1)))""")
+
+            db.execute("""CREATE TABLE IF NOT EXISTS guardian_consumption_evidence (
+                challenge TEXT PRIMARY KEY, proof_digest TEXT NOT NULL,
+                proof_json BLOB NOT NULL, consumed_at INTEGER NOT NULL,
+                FOREIGN KEY(challenge) REFERENCES guardian_challenges(challenge))""")
+
+    def consumption_evidence(self, challenge):
+        """Read local evidence; absence for legacy consumed challenges is possible."""
+        with closing(self.registry._connect()) as db:
+            row = db.execute("""SELECT proof_digest,proof_json,consumed_at
+                FROM guardian_consumption_evidence WHERE challenge=?""",(challenge,)).fetchone()
+            if row is None:
+                return None
+            return dict(challenge=challenge,proof_digest=row[0],proof_json=bytes(row[1]),consumed_at=row[2])
 
     def issue(self, expected: GuardianExpectation, *, now: int, ttl: int = 120):
         """Trusted caller supplies transaction context; gate generates challenge."""
@@ -60,4 +75,8 @@ class GuardianReplayGate:
                 return False
             changed = db.execute("UPDATE guardian_challenges SET consumed=1 WHERE challenge=? AND consumed=0",
                                  (expected.challenge,)).rowcount
-            return changed == 1
+            if changed != 1:
+                return False
+            db.execute("INSERT INTO guardian_consumption_evidence VALUES (?,?,?,?)",
+                (expected.challenge,sha256_json(proof),canonical_json(proof),now))
+            return True
