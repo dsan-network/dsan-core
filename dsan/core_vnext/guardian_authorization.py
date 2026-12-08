@@ -3,7 +3,8 @@ from dataclasses import dataclass
 import re
 from typing import Mapping, Any
 
-from .event_crypto import EventKeyBinding, verify_signed_event
+from .event_crypto import EventKeyBinding
+from .guardian_crypto import verify_guardian_signature
 
 PROTOCOL = "dsan:guardian-transaction-authorization:p0:1"
 FIELDS = frozenset(("protocol", "object_id", "actor", "dse_id", "device_id",
@@ -54,6 +55,6 @@ def verify_guardian_proof(proof: Mapping[str, Any], expected: GuardianExpectatio
     if not re.fullmatch(r"[A-Za-z0-9_-]{86}", integrity["signature"]):
         return False
     try:
-        return verify_signed_event(proof, expected.binding).accepted
+        return verify_guardian_signature(proof, expected.binding)
     except (ValueError, TypeError, OverflowError):
         return False
