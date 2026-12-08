@@ -45,6 +45,32 @@ class ReplayTests(unittest.TestCase):
         self.gate = GuardianReplayGate(GuardianTrustRegistry(self.path))
         self.assertFalse(self.consume())
 
+    def test_atomic_evidence(self):
+        from dsan.core_vnext.execution_ledger import canonical_json, sha256_json
+        self.assertIsNone(self.gate.consumption_evidence(self.expected.challenge))
+        self.assertTrue(self.consume())
+        gate=GuardianReplayGate(GuardianTrustRegistry(self.path))
+        evidence=gate.consumption_evidence(self.expected.challenge)
+        self.assertEqual(evidence["proof_json"],canonical_json(self.proof))
+        self.assertEqual(evidence["proof_digest"],sha256_json(self.proof))
+        self.assertEqual(evidence["consumed_at"],150)
+        self.assertFalse(self.consume())
+
+    def test_evidence_failure_rolls_back(self):
+        import sqlite3
+        from contextlib import closing
+        with closing(self.registry._connect()) as db, db:
+            db.execute("""CREATE TRIGGER fail_evidence BEFORE INSERT ON guardian_consumption_evidence
+                BEGIN SELECT RAISE(ABORT,'injected failure'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.consume()
+        self.assertIsNone(self.gate.consumption_evidence(self.expected.challenge))
+        with closing(self.registry._connect()) as db, db:
+            self.assertEqual(db.execute("SELECT consumed FROM guardian_challenges WHERE challenge=?",
+                (self.expected.challenge,)).fetchone()[0],0)
+            db.execute("DROP TRIGGER fail_evidence")
+        self.assertTrue(self.consume())
+
     def test_concurrent(self):
         with ThreadPoolExecutor(max_workers=8) as pool:
             results = list(pool.map(lambda _: self.consume(),range(8)))
